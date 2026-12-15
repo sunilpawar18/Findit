@@ -1,6 +1,7 @@
 import mimetypes
 import os
 import smtplib
+import threading
 import time
 from datetime import datetime
 from email.message import EmailMessage
@@ -15,45 +16,94 @@ from db_logger import DetectionLogger
 
 load_dotenv()
 
+EXCLUDED_LABELS: set[str] = {"person"}
+
+state_lock = threading.Lock()
 recent_alerts: list[dict] = []
+latest_frame_jpeg: bytes | None = None
 active_alert_email: str | None = None
 active_user_id: int = 1
 vision_enabled: bool = False
 
 
-def set_signup_alert_email(email: str) -> str:
-    global active_alert_email
+def set_latest_annotated_jpeg(frame) -> None:
+    global latest_frame_jpeg
+    if frame is None:
+        with state_lock:
+            latest_frame_jpeg = None
+        return
+    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    if ok:
+        with state_lock:
+            latest_frame_jpeg = buf.tobytes()
+
+
+def get_latest_annotated_jpeg() -> bytes | None:
+    with state_lock:
+        return latest_frame_jpeg
+
+
+def set_signup_alert_email(email: str, user_id: int | None = None) -> str:
+    global active_alert_email, active_user_id
     normalized = validate_email(email.strip(), check_deliverability=False).normalized
-    active_alert_email = normalized
+    with state_lock:
+        active_alert_email = normalized
+        if user_id is not None:
+            active_user_id = int(user_id)
     return normalized
 
 
 def set_active_alert_session(email: str, user_id: int = 1) -> None:
     global active_alert_email, active_user_id
-    active_alert_email = validate_email(email.strip(), check_deliverability=False).normalized
-    active_user_id = int(user_id)
+    normalized = validate_email(email.strip(), check_deliverability=False).normalized
+    with state_lock:
+        active_alert_email = normalized
+        active_user_id = int(user_id)
 
 
 def clear_active_alert_session() -> None:
     global active_alert_email
-    active_alert_email = None
+    with state_lock:
+        active_alert_email = None
 
 
 def enable_vision_capture() -> None:
     global vision_enabled
-    vision_enabled = True
+    with state_lock:
+        vision_enabled = True
+        email = active_alert_email
+        uid = active_user_id
+    print(
+        f"[VISION FLAG] enable_vision_capture() -> vision_enabled=True, "
+        f"email={email}, user_id={uid}"
+    )
 
 
 def disable_vision_capture() -> None:
     global vision_enabled
-    vision_enabled = False
+    with state_lock:
+        vision_enabled = False
+    set_latest_annotated_jpeg(None)
+    print("[VISION FLAG] disable_vision_capture() -> vision_enabled=False")
+
+
+def is_vision_enabled() -> bool:
+    with state_lock:
+        return vision_enabled
+
+
+def get_active_user_id() -> int:
+    with state_lock:
+        return active_user_id
 
 
 def get_active_alert_email() -> str | None:
-    if not active_alert_email:
+    with state_lock:
+        raw_email = active_alert_email
+    if not raw_email:
         return None
     try:
-        return validate_email(active_alert_email.strip(), check_deliverability=False).normalized
+        return validate_email(raw_email.strip(), check_deliverability=False).normalized
     except EmailNotValidError:
         return None
 
@@ -120,26 +170,48 @@ def send_lost_item_email(
     return True
 
 
+def _open_camera(camera_index: int):
+    if os.name == "nt":
+        cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+        if cap.isOpened():
+            return cap
+        cap.release()
+    cap = cv2.VideoCapture(camera_index)
+    if cap.isOpened():
+        return cap
+    cap.release()
+    return None
+
+
 def run_vision_poc(
-    model_name: str = "yolov8n.pt",
+    model_name: str = "yolov8s.pt",
     camera_index: int = 0,
-    conf_threshold: float = 0.5,
+    conf_threshold: float = 0.68,
+    min_hits: int = 4,
+    min_box_area_ratio: float = 0.005,
+    max_box_area_ratio: float = 0.75,
     cooldown_seconds: float = 5.0,
     missing_alert_seconds: float = 6.5,
     snapshot_dir: str = "snapshots",
     target_labels: set[str] | None = None,
     flip_code: int | None = 1,
-    show_window: bool = True,
+    show_window: bool = False,
     stop_event=None,
 ) -> None:
     out_dir = Path(snapshot_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    print(f"[VISION THREAD] Loading YOLO model ({model_name})...")
     model = YOLO(model_name)
-    logger = DetectionLogger(user_id=active_user_id, camera_id=1)
+    print("[VISION THREAD] Ready and waiting for signup/login...")
 
+    logger: DetectionLogger | None = None
     cap = None
+    paused_logged = False
+    last_db_error_at = 0.0
+    last_cam_error_at = 0.0
     last_saved: dict[int, float] = {}
+    candidate_tracks: dict[int, dict] = {}
     active_tracks: dict[int, dict] = {}
 
     try:
@@ -147,26 +219,56 @@ def run_vision_poc(
             if stop_event is not None and stop_event.is_set():
                 break
 
-            if not vision_enabled:
+            if not is_vision_enabled():
                 if cap is not None:
                     cap.release()
                     cap = None
+                    candidate_tracks.clear()
                     active_tracks.clear()
                     last_saved.clear()
-                    print("[VISION PAUSED] User logged out — camera released.")
+                    model = YOLO(model_name)
+                set_latest_annotated_jpeg(None)
+                if logger is not None:
+                    logger.close()
+                    logger = None
+                if not paused_logged:
+                    print("[VISION PAUSED] Camera released.")
+                    paused_logged = True
                 time.sleep(0.2)
                 continue
 
-            if cap is None:
-                cap = cv2.VideoCapture(camera_index)
-                if not cap.isOpened():
-                    cap = None
-                    time.sleep(0.5)
-                    continue
-                print("[VISION STARTED] User signed in — camera capturing.")
+            paused_logged = False
+            desired_user_id = get_active_user_id()
 
-            if logger.user_id != active_user_id:
-                logger.user_id = active_user_id
+            if logger is None:
+                try:
+                    logger = DetectionLogger(user_id=desired_user_id, camera_id=1)
+                except Exception as db_err:
+                    now_err = time.monotonic()
+                    if now_err - last_db_error_at >= 3.0:
+                        print(f"[VISION ERROR] DB logger init failed: {db_err}")
+                        last_db_error_at = now_err
+                    time.sleep(1.0)
+                    continue
+
+            if cap is None:
+                cap = _open_camera(camera_index)
+                if cap is None:
+                    now_err = time.monotonic()
+                    if now_err - last_cam_error_at >= 3.0:
+                        print(
+                            f"[VISION ERROR] Could not open camera index {camera_index}. Retrying..."
+                        )
+                        last_cam_error_at = now_err
+                    time.sleep(1.0)
+                    continue
+                print(
+                    f"[VISION STARTED] Camera capturing (user_id={desired_user_id}, "
+                    f"email={get_active_alert_email()})."
+                )
+
+            if logger.user_id != desired_user_id:
+                logger.user_id = desired_user_id
 
             ok, frame = cap.read()
             if not ok or frame is None:
@@ -176,10 +278,14 @@ def run_vision_poc(
             if flip_code is not None:
                 frame = cv2.flip(frame, flip_code)
 
+            frame_h, frame_w = frame.shape[:2]
+            frame_area = float(frame_h * frame_w)
+
             results = model.track(
                 source=frame,
                 persist=True,
                 conf=conf_threshold,
+                iou=0.5,
                 tracker="bytetrack.yaml",
                 verbose=False,
             )
@@ -188,6 +294,7 @@ def run_vision_poc(
             boxes = result.boxes
             annotated_frame = frame.copy()
             now = time.monotonic()
+            seen_this_frame: set[int] = set()
 
             if boxes is not None and boxes.id is not None:
                 xyxy_list = boxes.xyxy.cpu().numpy()
@@ -198,14 +305,39 @@ def run_vision_poc(
                 for box, track_id, cls_id, conf in zip(
                     xyxy_list, ids_list, cls_list, conf_list
                 ):
+                    if float(conf) < conf_threshold:
+                        continue
+
                     label = model.names[int(cls_id)]
+                    if label in EXCLUDED_LABELS:
+                        continue
                     if target_labels is not None and label not in target_labels:
                         continue
 
                     tid = int(track_id)
                     x1, y1, x2, y2 = map(int, box)
                     x1, y1 = max(0, x1), max(0, y1)
-                    x2, y2 = min(frame.shape[1], x2), min(frame.shape[0], y2)
+                    x2, y2 = min(frame_w, x2), min(frame_h, y2)
+
+                    box_area_ratio = ((x2 - x1) * (y2 - y1)) / frame_area
+                    if box_area_ratio < min_box_area_ratio or box_area_ratio > max_box_area_ratio:
+                        continue
+
+                    seen_this_frame.add(tid)
+
+                    if tid not in active_tracks:
+                        cand = candidate_tracks.get(tid)
+                        if cand and cand["label"] == label:
+                            cand["hits"] += 1
+                            cand["last_seen_mono"] = now
+                        else:
+                            cand = {"label": label, "hits": 1, "last_seen_mono": now}
+                            candidate_tracks[tid] = cand
+
+                        if cand["hits"] < min_hits:
+                            continue
+
+                        candidate_tracks.pop(tid, None)
 
                     prev_track = active_tracks.get(tid)
                     if prev_track and prev_track.get("alert_sent"):
@@ -220,18 +352,17 @@ def run_vision_poc(
                         "alert_sent": False,
                     }
 
-                    if show_window:
-                        caption = f"ID:{tid} {label} {conf:.2f}"
-                        cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), (0, 200, 0), 2)
-                        cv2.putText(
-                            annotated_frame,
-                            caption,
-                            (x1, max(20, y1 - 8)),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.6,
-                            (0, 200, 0),
-                            2,
-                        )
+                    caption = f"ID:{tid} {label} {conf:.2f}"
+                    cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), (13, 122, 133), 2)
+                    cv2.putText(
+                        annotated_frame,
+                        caption,
+                        (x1, max(24, y1 - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.65,
+                        (95, 208, 217),
+                        2,
+                    )
 
                     prev_time = last_saved.get(tid, -cooldown_seconds)
                     if now - prev_time >= cooldown_seconds:
@@ -246,16 +377,26 @@ def run_vision_poc(
                         image_to_save = crop if crop.size > 0 else frame
                         cv2.imwrite(str(filepath), image_to_save)
 
-                        detection_id = logger.log_detection(
-                            label=label,
-                            track_id=tid,
-                            confidence=float(conf),
-                            seen_at=seen_at,
-                            snapshot_path=norm_path,
-                        )
-                        active_tracks[tid]["detection_id"] = detection_id
-                        active_tracks[tid]["snapshot_path"] = norm_path
-                        print(f"[LOGGED id={detection_id}] {label} -> {norm_path}")
+                        try:
+                            detection_id = logger.log_detection(
+                                label=label,
+                                track_id=tid,
+                                confidence=float(conf),
+                                seen_at=seen_at,
+                                snapshot_path=norm_path,
+                            )
+                            active_tracks[tid]["detection_id"] = detection_id
+                            active_tracks[tid]["snapshot_path"] = norm_path
+                            print(
+                                f"[LOGGED id={detection_id}] {label} "
+                                f"(conf={conf:.2f}) -> {norm_path}"
+                            )
+                        except Exception as log_err:
+                            print(f"[VISION ERROR] Failed to log detection: {log_err}")
+
+            for cid in list(candidate_tracks.keys()):
+                if cid not in seen_this_frame:
+                    candidate_tracks.pop(cid, None)
 
             for tid, info in active_tracks.items():
                 absent_for = now - info["last_seen_mono"]
@@ -277,21 +418,24 @@ def run_vision_poc(
                     except Exception as e:
                         print(f"[EMAIL ERROR] {e}")
 
-                    recent_alerts.insert(
-                        0,
-                        {
-                            "id": f"{tid}_{int(time.time() * 1000)}",
-                            "item_id": item_id,
-                            "object_name": item_name,
-                            "track_id": tid,
-                            "missing_seconds": round(absent_for, 1),
-                            "last_seen": info["last_seen_dt"].strftime("%Y-%m-%d %H:%M:%S"),
-                            "alerted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                            "snapshot_url": snap_url,
-                            "email_sent": emailed,
-                        },
-                    )
-                    del recent_alerts[20:]
+                    with state_lock:
+                        recent_alerts.insert(
+                            0,
+                            {
+                                "id": f"{tid}_{int(time.time() * 1000)}",
+                                "item_id": item_id,
+                                "object_name": item_name,
+                                "track_id": tid,
+                                "missing_seconds": round(absent_for, 1),
+                                "last_seen": info["last_seen_dt"].strftime("%Y-%m-%d %H:%M:%S"),
+                                "alerted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "snapshot_url": snap_url,
+                                "email_sent": emailed,
+                            },
+                        )
+                        del recent_alerts[20:]
+
+            set_latest_annotated_jpeg(annotated_frame)
 
             if show_window:
                 cv2.imshow("FindIt AI - YOLO + ByteTrack PoC", annotated_frame)
@@ -305,7 +449,8 @@ def run_vision_poc(
             cap.release()
         if show_window:
             cv2.destroyAllWindows()
-        logger.close()
+        if logger is not None:
+            logger.close()
 
 
 if __name__ == "__main__":
