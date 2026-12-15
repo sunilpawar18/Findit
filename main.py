@@ -3,7 +3,6 @@ import random
 import smtplib
 import threading
 import time
-from datetime import datetime
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -11,6 +10,7 @@ from dotenv import load_dotenv
 from email_validator import EmailNotValidError, validate_email
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -19,6 +19,7 @@ from vision_poc import (
     clear_active_alert_session,
     disable_vision_capture,
     enable_vision_capture,
+    get_latest_annotated_jpeg,
     recent_alerts,
     run_vision_poc,
     set_active_alert_session,
@@ -58,6 +59,11 @@ class VerifyOtpRequest(BaseModel):
     otp: str
 
 
+class RestoreSessionRequest(BaseModel):
+    email: str
+    user_id: int = 1
+
+
 def get_db_connection():
     conn = creatconn()
     if conn is None:
@@ -88,6 +94,17 @@ def send_otp_email(to_email: str, otp: str) -> None:
         server.starttls()
         server.login(sender_email, app_password)
         server.send_message(msg)
+
+
+def iter_mjpeg_frames():
+    while True:
+        frame_bytes = get_latest_annotated_jpeg()
+        if frame_bytes is not None:
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
+            )
+        time.sleep(0.05)
 
 
 @app.on_event("startup")
@@ -198,11 +215,26 @@ def verify_otp(payload: VerifyOtpRequest):
         conn.close()
 
 
+@app.post("/auth/restore-session")
+def restore_session(payload: RestoreSessionRequest):
+    set_active_alert_session(payload.email, user_id=payload.user_id)
+    enable_vision_capture()
+    return {"restored": True}
+
+
 @app.post("/auth/logout")
 def logout_user():
     clear_active_alert_session()
     disable_vision_capture()
     return {"logged_out": True}
+
+
+@app.get("/vision/stream")
+def vision_stream():
+    return StreamingResponse(
+        iter_mjpeg_frames(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
 
 
 @app.get("/alerts/lost")
