@@ -1,0 +1,7 @@
+fastapi
+uvicorn[standard]
+python-dotenv
+email-validator
+mysql-connector-python
+opencv-python-headless
+ultralytics
